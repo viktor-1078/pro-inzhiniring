@@ -1,0 +1,110 @@
+name: Cloud sandbox - Dynamic task execution
+
+on:
+  workflow_dispatch:
+    inputs:
+      parallel_workers:
+        description: Number of simultaneous dynamic task processes
+        type: choice
+        options:
+          - "16"
+          - "24"
+          - "32"
+        default: "32"
+        required: true
+      task_timeout_seconds:
+        description: Maximum execution time for each task
+        type: choice
+        options:
+          - "120"
+          - "180"
+          - "300"
+        default: "180"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  dynamic-worker:
+    name: Run 32 dynamic inline Python tasks
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the cloud sandbox
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install browser automation package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check playwright
+          if ($LASTEXITCODE -ne 0) { throw "Could not install Playwright." }
+
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path -LiteralPath $chrome)) {
+            throw "Google Chrome is not installed at the expected runner path: $chrome"
+          }
+
+          Write-Host "Python:"
+          python --version
+          Write-Host "Chrome:"
+          (Get-Item -LiteralPath $chrome).VersionInfo | Select-Object ProductVersion, FileVersion
+
+      - name: Validate generic worker and dynamic manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile sandbox/worker.py
+          if ($LASTEXITCODE -ne 0) { throw "Worker Python syntax validation failed." }
+          python -m json.tool sandbox/dynamic-tasks.json > $null
+          if ($LASTEXITCODE -ne 0) { throw "Dynamic task manifest is not valid JSON." }
+
+      - name: Execute dynamic task manifest
+        shell: pwsh
+        env:
+          SANDBOX_WORKERS: "${{ inputs.parallel_workers }}"
+          SANDBOX_TASK_TIMEOUT: "${{ inputs.task_timeout_seconds }}"
+          SITE_HANDLER_API_KEY: "${{ secrets.SITE_HANDLER_API_KEY }}"
+          CRAZYROUTER_API_KEY: "${{ secrets.CRAZYROUTER_API_KEY }}"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "Starting dynamic inline Python tasks."
+          Write-Host "Parallel workers: $env:SANDBOX_WORKERS"
+          Write-Host "Task timeout: $env:SANDBOX_TASK_TIMEOUT seconds"
+
+          python -u sandbox/worker.py --manifest sandbox/dynamic-tasks.json --workers $env:SANDBOX_WORKERS --timeout-seconds $env:SANDBOX_TASK_TIMEOUT
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "One or more dynamic cloud sandbox tasks failed. Inspect the task logs and summary artifact."
+          }
+
+      - name: Add task report to the GitHub Actions summary
+        if: always()
+        shell: pwsh
+        run: |
+          $report = 'cloud-sandbox-output/summary.md'
+          if (Test-Path -LiteralPath $report) {
+            Get-Content -Raw -LiteralPath $report |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          else {
+            "The dynamic worker did not produce a summary report." |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Upload dynamic task logs, reports and generated files
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloud-sandbox-dynamic-results-${{ github.run_id }}
+          path: cloud-sandbox-output/
+          if-no-files-found: warn
+          retention-days: 7
+          include-hidden-files: true

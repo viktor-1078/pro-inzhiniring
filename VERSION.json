@@ -1,0 +1,9 @@
+{
+  "schema": "cloud-agent-cloud-sandbox.version",
+  "version": "1.0.0-rc.13",
+  "channel": "candidate",
+  "installer_version": 2,
+  "source_repository": "dbnz1978-netizen/cloud-sandbox-app",
+  "source_branch": "main",
+  "notes": "В AI_START_RU.md встроена единая инструкция генерации и редактирования изображений через Crazyrouter; секрет CRAZYROUTER_API_KEY подключён к исполнительским workflow и защищён от переопределения заданием. Уточнена политика размеров и разрешений для запросов пользователя."
+}

@@ -1,0 +1,76 @@
+name: Cloud sandbox - Control running tasks
+
+run-name: Sandbox control - ${{ github.event.head_commit.message || github.run_id }}
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "controls/**"
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  control:
+    name: Apply sandbox control requests
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the control request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Validate control worker
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile sandbox/control_worker.py
+          if ($LASTEXITCODE -ne 0) { throw "Control worker syntax validation failed." }
+
+      - name: Apply control requests
+        shell: pwsh
+        env:
+          GITHUB_EVENT_BEFORE: "${{ github.event.before || '' }}"
+          GITHUB_SHA: "${{ github.sha }}"
+          GITHUB_RUN_ID: "${{ github.run_id }}"
+          GITHUB_TOKEN: "${{ github.token }}"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u sandbox/control_worker.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "One or more sandbox control requests failed."
+          }
+
+      - name: Add control result to GitHub Actions summary
+        if: always()
+        shell: pwsh
+        run: |
+          $report = 'control-output/control-results.json'
+          $errorReport = 'control-output/control-error.json'
+          if (Test-Path -LiteralPath $report) {
+            Get-Content -Raw -LiteralPath $report |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          elseif (Test-Path -LiteralPath $errorReport) {
+            Get-Content -Raw -LiteralPath $errorReport |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          else {
+            "The control worker did not produce a result." |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Upload control report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloud-sandbox-control-results-${{ github.run_id }}
+          path: control-output/
+          if-no-files-found: warn
+          retention-days: 90
+          include-hidden-files: true

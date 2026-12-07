@@ -1,0 +1,138 @@
+{
+  "version": 1,
+  "description": "16 concurrent functional workloads for the Cloud Agent worker.",
+  "tasks": [
+    {
+      "id": "runtime-info",
+      "name": "Inspect Python and runner resources",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "runtime-info"
+      ]
+    },
+    {
+      "id": "filesystem-io",
+      "name": "Write, read and copy a 24 MiB file",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "filesystem-io"
+      ]
+    },
+    {
+      "id": "data-pipeline",
+      "name": "Process 12,000 CSV rows and export summaries",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "data-pipeline"
+      ]
+    },
+    {
+      "id": "cpu-benchmark",
+      "name": "Run a CPU workload and compute a digest",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "cpu-benchmark"
+      ]
+    },
+    {
+      "id": "process-spawn",
+      "name": "Launch and collect four child Python processes",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "process-spawn"
+      ]
+    },
+    {
+      "id": "http-get",
+      "name": "Fetch a live HTTP page",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "http-get"
+      ]
+    },
+    {
+      "id": "http-parallel",
+      "name": "Perform four parallel HTTP requests",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "http-parallel"
+      ]
+    },
+    {
+      "id": "chrome-single",
+      "name": "Launch Chrome, navigate, inspect and screenshot",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "chrome-single"
+      ],
+      "timeout_seconds": 180
+    },
+    {
+      "id": "chrome-multi-tab",
+      "name": "Open and inspect five Chrome tabs",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "chrome-multi-tab"
+      ],
+      "timeout_seconds": 180
+    },
+    {
+      "id": "json-transform",
+      "name": "Transform and aggregate 20,000 JSON records",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "json-transform"
+      ]
+    },
+    {
+      "id": "package-check",
+      "name": "Verify installed Python automation packages",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "package-check"
+      ]
+    },
+    {
+      "id": "overlap-probe",
+      "name": "Measure actual concurrent worker overlap",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "overlap-probe"
+      ]
+    },
+    {
+      "id": "chrome-second-session",
+      "name": "Launch a second independent Chrome session",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "chrome-single"
+      ],
+      "timeout_seconds": 180
+    },
+    {
+      "id": "chrome-second-five-tabs",
+      "name": "Launch a second Chrome session with five tabs",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "chrome-multi-tab"
+      ],
+      "timeout_seconds": 180
+    },
+    {
+      "id": "http-parallel-second-wave",
+      "name": "Run another batch of four parallel HTTP requests",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "http-parallel"
+      ]
+    },
+    {
+      "id": "filesystem-io-second-wave",
+      "name": "Write, copy and verify another 24 MiB file",
+      "script": "sandbox/tasks/functional_task.py",
+      "args": [
+        "filesystem-io"
+      ]
+    }
+  ]
+}

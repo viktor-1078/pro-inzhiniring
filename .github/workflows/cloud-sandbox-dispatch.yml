@@ -1,0 +1,138 @@
+name: Cloud sandbox - GitHub inbox dispatch
+
+run-name: Sandbox task - ${{ github.event.head_commit.message || github.run_id }}
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "inbox/**"
+  workflow_dispatch:
+    inputs:
+      manifest_path:
+        description: JSON manifest path inside inbox/
+        type: string
+        required: true
+        default: "inbox/example-task.json"
+
+permissions:
+  contents: write
+
+jobs:
+  dispatch:
+    name: Execute submitted inbox tasks on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out the exact submitted commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright and verify Chrome
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check playwright cryptography
+          if ($LASTEXITCODE -ne 0) { throw "Could not install Playwright." }
+
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path -LiteralPath $chrome)) {
+            throw "Google Chrome is not installed at the expected runner path: $chrome"
+          }
+
+          Write-Host "Python:"
+          python --version
+          Write-Host "Chrome:"
+          (Get-Item -LiteralPath $chrome).VersionInfo | Select-Object ProductVersion, FileVersion
+
+      - name: Validate dispatch runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile sandbox/worker.py sandbox/dispatch_worker.py sandbox/publish_results.py sandbox/browser_profile_store.py sandbox/browser_profile_store_test.py sandbox/browser_profile_repository.py sandbox/browser_profile_repository_test.py sandbox/browser_sessions.py sandbox/browser_sessions_test.py sandbox/site_handler.py sandbox/site_handler_test.py sandbox/site_handler_db_test.py sandbox/large_input_transfer_test.py sandbox/browser_profile_dispatch_test.py
+          if ($LASTEXITCODE -ne 0) { throw "Sandbox dispatcher Python syntax validation failed." }
+
+      - name: Execute manifests submitted through inbox
+        id: execute_tasks
+        shell: pwsh
+        env:
+          GITHUB_EVENT_BEFORE: "${{ github.event.before || '' }}"
+          GITHUB_SHA: "${{ github.sha }}"
+          GITHUB_RUN_ID: "${{ github.run_id }}"
+          GITHUB_REPOSITORY: "${{ github.repository }}"
+          GITHUB_TOKEN: "${{ github.token }}"
+          BROWSER_PROFILE_ENCRYPTION_KEY: "${{ secrets.BROWSER_PROFILE_ENCRYPTION_KEY }}"
+          SITE_HANDLER_API_KEY: "${{ secrets.SITE_HANDLER_API_KEY }}"
+          CRAZYROUTER_API_KEY: "${{ secrets.CRAZYROUTER_API_KEY }}"
+          DISPATCH_MANIFEST: "${{ inputs.manifest_path || '' }}"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u sandbox/dispatch_worker.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "The inbox task failed. Inspect dispatch-error.json or summary.json in the artifact."
+          }
+
+      - name: Add task report to GitHub Actions summary
+        if: always()
+        shell: pwsh
+        run: |
+          $report = 'cloud-sandbox-output/summary.md'
+          $dispatchError = 'cloud-sandbox-output/dispatch-error.json'
+          $dispatchStatus = 'cloud-sandbox-output/dispatch.json'
+          if (Test-Path -LiteralPath $report) {
+            Get-Content -Raw -LiteralPath $report |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          elseif (Test-Path -LiteralPath $dispatchError) {
+            Get-Content -Raw -LiteralPath $dispatchError |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          elseif (Test-Path -LiteralPath $dispatchStatus) {
+            Get-Content -Raw -LiteralPath $dispatchStatus |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          else {
+            "The dispatcher did not produce an execution report." |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Publish durable results to a per-run branch
+        if: always()
+        shell: pwsh
+        env:
+          CLOUD_SANDBOX_EXECUTION_OUTCOME: "${{ steps.execute_tasks.outcome }}"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u sandbox/publish_results.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not publish durable sandbox results to the repository."
+          }
+          "Persistent results: sandbox-results/run-$env:GITHUB_RUN_ID-attempt-$env:GITHUB_RUN_ATTEMPT / persistent-results/$env:GITHUB_RUN_ID/" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload task reports, logs and generated files
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloud-sandbox-task-results-${{ github.run_id }}
+          path: |
+            cloud-sandbox-output/
+            !cloud-sandbox-output/**/browser-profile-states/**
+            !cloud-sandbox-output/**/browser-profile-state/**
+            !cloud-sandbox-output/**/profile-states/**
+            !cloud-sandbox-output/**/profile-state/**
+            !cloud-sandbox-output/**/storage-states/**
+            !cloud-sandbox-output/**/auth-states/**
+            !cloud-sandbox-output/**/storage-state*.json
+            !cloud-sandbox-output/**/auth-state*.json
+          if-no-files-found: warn
+          retention-days: 90
+          include-hidden-files: true

@@ -1,0 +1,83 @@
+name: Cloud sandbox - Python Chrome automation test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-chrome-test:
+    name: Control Chrome from Python
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Install Playwright for Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check playwright
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not install the Playwright Python package."
+          }
+
+      - name: Launch Chrome and open a test page
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          @'
+          import sys
+          from playwright.sync_api import sync_playwright
+
+          # Avoid UnicodeEncodeError when GitHub's Windows console uses a legacy code page.
+          if hasattr(sys.stdout, "reconfigure"):
+              sys.stdout.reconfigure(errors="backslashreplace")
+
+          print("Python:", sys.version)
+
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.launch(
+                  channel="chrome",
+                  headless=True,
+              )
+              try:
+                  print("Chrome version:", browser.version)
+                  page = browser.new_page()
+                  response = page.goto(
+                      "https://example.com",
+                      wait_until="domcontentloaded",
+                      timeout=30000,
+                  )
+
+                  if response is None:
+                      raise RuntimeError("The test page returned no HTTP response.")
+
+                  print("HTTP status:", response.status)
+                  title = page.title()
+                  body_text = page.locator("body").inner_text(timeout=10000)
+
+                  print("Page title:", title)
+                  print("Body text (escaped):", ascii(body_text[:500]))
+
+                  if response.status != 200:
+                      raise RuntimeError(
+                          f"Expected HTTP 200, received {response.status}."
+                      )
+
+                  if title != "Example Domain":
+                      raise RuntimeError(f"Unexpected page title: {title!r}")
+
+                  if not body_text.strip():
+                      raise RuntimeError("The page body is empty.")
+
+                  print("Page body is non-empty.")
+                  print("PYTHON_CHROME_AUTOMATION_TEST=SUCCESS")
+              finally:
+                  browser.close()
+          '@ | python -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Python/Chrome automation test failed."
+          }

@@ -1,0 +1,121 @@
+name: Cloud sandbox - Queue API
+
+on:
+  workflow_dispatch:
+    inputs:
+      parallel_workers:
+        description: Number of concurrent queue workers
+        type: choice
+        options:
+          - "16"
+          - "32"
+          - "48"
+        default: "32"
+        required: true
+      task_timeout_seconds:
+        description: Per-task execution timeout
+        type: choice
+        options:
+          - "120"
+          - "180"
+          - "300"
+        default: "180"
+        required: true
+      max_wait_seconds:
+        description: Maximum time to wait for the queue to finish
+        type: choice
+        options:
+          - "180"
+          - "300"
+          - "600"
+        default: "300"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  queue-api:
+    name: Submit 48 tasks through the HTTP queue
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the cloud sandbox
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install browser automation package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check playwright
+          if ($LASTEXITCODE -ne 0) { throw "Could not install Playwright." }
+
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path -LiteralPath $chrome)) {
+            throw "Google Chrome is not installed at the expected runner path: $chrome"
+          }
+          Write-Host "Python:"
+          python --version
+          Write-Host "Chrome:"
+          (Get-Item -LiteralPath $chrome).VersionInfo | Select-Object ProductVersion, FileVersion
+
+      - name: Validate queue runtime and client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile sandbox/worker.py sandbox/dispatch_worker.py sandbox/publish_results.py sandbox/control_worker.py sandbox/site_handler.py sandbox/site_handler_test.py sandbox/browser_profile_store.py sandbox/browser_profile_store_test.py sandbox/browser_profile_repository.py sandbox/browser_profile_repository_test.py sandbox/browser_sessions.py sandbox/browser_sessions_test.py sandbox/queue_store.py sandbox/queue_server.py sandbox/queue_client.py sandbox/queue_persistence_test.py sandbox/browser_profile_dispatch_test.py
+          if ($LASTEXITCODE -ne 0) { throw "Queue Python syntax validation failed." }
+
+      - name: Submit and execute 48 tasks through HTTP queue
+        shell: pwsh
+        env:
+          QUEUE_WORKERS: "${{ inputs.parallel_workers || '32' }}"
+          QUEUE_TIMEOUT: "${{ inputs.task_timeout_seconds || '180' }}"
+          QUEUE_MAX_WAIT: "${{ inputs.max_wait_seconds || '300' }}"
+          SITE_HANDLER_API_KEY: "${{ secrets.SITE_HANDLER_API_KEY }}"
+          CRAZYROUTER_API_KEY: "${{ secrets.CRAZYROUTER_API_KEY }}"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u sandbox/queue_client.py --workers $env:QUEUE_WORKERS --timeout-seconds $env:QUEUE_TIMEOUT --max-wait-seconds $env:QUEUE_MAX_WAIT
+          if ($LASTEXITCODE -ne 0) {
+            throw "The queue API functional test failed. Inspect the queue server log and task results."
+          }
+
+      - name: Verify SQLite queue and artifacts survive server restart
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u sandbox/queue_persistence_test.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "Queue persistence and restart test failed."
+          }
+
+      - name: Add queue report to GitHub Actions summary
+        if: always()
+        shell: pwsh
+        run: |
+          $report = 'cloud-sandbox-output/queue-summary.md'
+          if (Test-Path -LiteralPath $report) {
+            Get-Content -Raw -LiteralPath $report |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          else {
+            "The queue did not produce its report. Inspect the queue server log." |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Upload queue reports, task logs and generated files
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloud-sandbox-queue-results-${{ github.run_id }}
+          path: cloud-sandbox-output/
+          if-no-files-found: warn
+          retention-days: 7
+          include-hidden-files: true

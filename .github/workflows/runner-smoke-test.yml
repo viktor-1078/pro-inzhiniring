@@ -1,0 +1,70 @@
+name: Cloud sandbox - Windows runner smoke test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runner-smoke-test:
+    name: Inspect temporary Windows runner
+    runs-on: windows-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Verify Windows runner and inspect available tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host "=== Runner identity ==="
+          Write-Host "RUNNER_OS=$env:RUNNER_OS"
+          Write-Host "RUNNER_ARCH=$env:RUNNER_ARCH"
+          Write-Host "Computer=$env:COMPUTERNAME"
+          Write-Host "OS version=$([System.Environment]::OSVersion.Version)"
+
+          if ($env:RUNNER_OS -ne 'Windows') {
+            throw "Expected a Windows runner, got '$env:RUNNER_OS'."
+          }
+
+          Write-Host ""
+          Write-Host "=== Python availability ==="
+          $python = Get-Command python.exe -ErrorAction SilentlyContinue
+          if ($python) {
+            Write-Host "python.exe path: $($python.Source)"
+            & $python.Source --version
+            if ($LASTEXITCODE -ne 0) {
+              throw "python.exe was found but failed to report its version."
+            }
+          }
+          else {
+            Write-Host "python.exe was not found on PATH."
+          }
+
+          $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
+          if ($pyLauncher) {
+            Write-Host "Python launcher: $($pyLauncher.Source)"
+            & $pyLauncher.Source -0p
+          }
+          else {
+            Write-Host "py.exe launcher was not found."
+          }
+
+          Write-Host ""
+          Write-Host "=== Browser availability ==="
+          $browserCandidates = @(
+            "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+          )
+
+          foreach ($candidate in $browserCandidates) {
+            if (Test-Path -LiteralPath $candidate) {
+              Write-Host "Found browser: $candidate"
+            }
+          }
+
+          Write-Host ""
+          Write-Host "Runner smoke test completed. No repository secrets were accessed.";

@@ -1,0 +1,453 @@
+name: Cloud sandbox - AppContainer filesystem isolation test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  appcontainer-filesystem-test:
+    name: Verify AppContainer cannot read host-only file
+    runs-on: windows-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Test directory traversal and protected file denial
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          @'
+          import ctypes
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import uuid
+          from ctypes import wintypes
+
+          if os.name != "nt":
+              raise RuntimeError("This test requires Windows.")
+          if hasattr(sys.stdout, "reconfigure"):
+              sys.stdout.reconfigure(errors="backslashreplace")
+
+          kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+          advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+          userenv = ctypes.WinDLL("userenv", use_last_error=True)
+          ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+
+          class SID_AND_ATTRIBUTES(ctypes.Structure):
+              _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+          class SECURITY_CAPABILITIES(ctypes.Structure):
+              _fields_ = [
+                  ("AppContainerSid", ctypes.c_void_p),
+                  ("Capabilities", ctypes.POINTER(SID_AND_ATTRIBUTES)),
+                  ("CapabilityCount", wintypes.DWORD),
+                  ("Reserved", wintypes.DWORD),
+              ]
+
+          class STARTUPINFOW(ctypes.Structure):
+              _fields_ = [
+                  ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR),
+                  ("lpDesktop", wintypes.LPWSTR), ("lpTitle", wintypes.LPWSTR),
+                  ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                  ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD),
+                  ("dwXCountChars", wintypes.DWORD), ("dwYCountChars", wintypes.DWORD),
+                  ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                  ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+                  ("lpReserved2", ctypes.POINTER(ctypes.c_ubyte)),
+                  ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE),
+                  ("hStdError", wintypes.HANDLE),
+              ]
+
+          class STARTUPINFOEXW(ctypes.Structure):
+              _fields_ = [("StartupInfo", STARTUPINFOW), ("lpAttributeList", ctypes.c_void_p)]
+
+          class PROCESS_INFORMATION(ctypes.Structure):
+              _fields_ = [
+                  ("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                  ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD),
+              ]
+
+          class TOKEN_USER(ctypes.Structure):
+              _fields_ = [("User", SID_AND_ATTRIBUTES)]
+
+          class TOKEN_APPCONTAINER_INFORMATION(ctypes.Structure):
+              _fields_ = [("TokenAppContainer", ctypes.c_void_p)]
+
+          def check(ok, operation):
+              if not ok:
+                  raise ctypes.WinError(ctypes.get_last_error(), operation)
+
+          def check_hresult(hr, operation):
+              if hr < 0:
+                  raise OSError(f"{operation} failed with HRESULT 0x{ctypes.c_uint32(hr).value:08X}")
+
+          userenv.CreateAppContainerProfile.argtypes = [
+              wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+              ctypes.POINTER(SID_AND_ATTRIBUTES), wintypes.DWORD,
+              ctypes.POINTER(ctypes.c_void_p),
+          ]
+          userenv.CreateAppContainerProfile.restype = ctypes.c_long
+          userenv.DeleteAppContainerProfile.argtypes = [wintypes.LPCWSTR]
+          userenv.DeleteAppContainerProfile.restype = ctypes.c_long
+          userenv.GetAppContainerFolderPath.argtypes = [
+              wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPWSTR)
+          ]
+          userenv.GetAppContainerFolderPath.restype = ctypes.c_long
+          ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+          ole32.CoTaskMemFree.restype = None
+
+          kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+          kernel32.InitializeProcThreadAttributeList.argtypes = [
+              ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)
+          ]
+          kernel32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+          kernel32.UpdateProcThreadAttribute.argtypes = [
+              ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p,
+              ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)
+          ]
+          kernel32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+          kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+          kernel32.DeleteProcThreadAttributeList.restype = None
+          kernel32.CreateProcessW.argtypes = [
+              wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_wchar), ctypes.c_void_p,
+              ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p,
+              wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(PROCESS_INFORMATION)
+          ]
+          kernel32.CreateProcessW.restype = wintypes.BOOL
+          kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+          kernel32.WaitForSingleObject.restype = wintypes.DWORD
+          kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+          kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+          kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+          kernel32.TerminateProcess.restype = wintypes.BOOL
+          kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+          kernel32.CloseHandle.restype = wintypes.BOOL
+          kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+          kernel32.LocalFree.restype = ctypes.c_void_p
+
+          advapi32.OpenProcessToken.argtypes = [
+              wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+          ]
+          advapi32.OpenProcessToken.restype = wintypes.BOOL
+          advapi32.GetTokenInformation.argtypes = [
+              wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+              wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+          ]
+          advapi32.GetTokenInformation.restype = wintypes.BOOL
+          advapi32.ConvertSidToStringSidW.argtypes = [
+              ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)
+          ]
+          advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+          advapi32.FreeSid.argtypes = [ctypes.c_void_p]
+          advapi32.FreeSid.restype = ctypes.c_void_p
+
+          TOKEN_QUERY = 0x0008
+          TOKEN_USER_CLASS = 1
+          TOKEN_APPCONTAINER_SID_CLASS = 31
+          EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+          CREATE_NO_WINDOW = 0x08000000
+          PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
+          WAIT_OBJECT_0 = 0
+
+          profile_name = "CloudAgentFs_" + uuid.uuid4().hex
+          profile_sid = ctypes.c_void_p()
+          current_token = wintypes.HANDLE()
+          token_sid_string = wintypes.LPWSTR()
+          appcontainer_folder_ptr = wintypes.LPWSTR()
+          appcontainer_folder_path = None
+          test_dir = None
+          attribute_buffer = None
+          attribute_initialized = False
+          allowed_file = None
+          host_file = None
+          profile_created = False
+          app_sid_value = None
+
+          try:
+              check(
+                  advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(current_token)),
+                  "OpenProcessToken(current process)",
+              )
+              needed = wintypes.DWORD(0)
+              advapi32.GetTokenInformation(current_token, TOKEN_USER_CLASS, None, 0, ctypes.byref(needed))
+              if ctypes.get_last_error() != 122:
+                  raise ctypes.WinError(ctypes.get_last_error(), "GetTokenInformation(size)")
+              token_user_buffer = ctypes.create_string_buffer(needed.value)
+              check(
+                  advapi32.GetTokenInformation(
+                      current_token, TOKEN_USER_CLASS, token_user_buffer,
+                      needed.value, ctypes.byref(needed)
+                  ),
+                  "GetTokenInformation(TokenUser)",
+              )
+              token_user = ctypes.cast(token_user_buffer, ctypes.POINTER(TOKEN_USER)).contents
+              check(
+                  advapi32.ConvertSidToStringSidW(token_user.User.Sid, ctypes.byref(token_sid_string)),
+                  "ConvertSidToStringSidW(current user)",
+              )
+              current_user_sid = token_sid_string.value
+              kernel32.LocalFree(ctypes.cast(token_sid_string, ctypes.c_void_p))
+              token_sid_string = wintypes.LPWSTR()
+
+              hr = userenv.CreateAppContainerProfile(
+                  profile_name, "Cloud Agent filesystem isolation test",
+                  "Temporary profile for testing protected file access.",
+                  None, 0, ctypes.byref(profile_sid)
+              )
+              check_hresult(hr, "CreateAppContainerProfile")
+              profile_created = True
+              print("Temporary AppContainer profile created.")
+
+              security = SECURITY_CAPABILITIES()
+              security.AppContainerSid = profile_sid
+              security.Capabilities = None
+              security.CapabilityCount = 0
+              security.Reserved = 0
+
+              attribute_size = ctypes.c_size_t(0)
+              kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attribute_size))
+              if ctypes.get_last_error() != 122:
+                  raise ctypes.WinError(ctypes.get_last_error(), "InitializeProcThreadAttributeList(size)")
+              attribute_buffer = ctypes.create_string_buffer(attribute_size.value)
+              attribute_list = ctypes.cast(attribute_buffer, ctypes.c_void_p)
+              check(
+                  kernel32.InitializeProcThreadAttributeList(
+                      attribute_list, 1, 0, ctypes.byref(attribute_size)
+                  ),
+                  "InitializeProcThreadAttributeList",
+              )
+              attribute_initialized = True
+              check(
+                  kernel32.UpdateProcThreadAttribute(
+                      attribute_list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                      ctypes.byref(security), ctypes.sizeof(security), None, None
+                  ),
+                  "UpdateProcThreadAttribute(SECURITY_CAPABILITIES)",
+              )
+
+              system_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32")
+              cmd_exe = os.path.join(system_dir, "cmd.exe")
+              icacls_exe = os.path.join(system_dir, "icacls.exe")
+              if not os.path.isfile(cmd_exe) or not os.path.isfile(icacls_exe):
+                  raise FileNotFoundError("Required Windows system tools were not found.")
+
+              advapi32.ConvertSidToStringSidW(profile_sid, ctypes.byref(token_sid_string))
+              app_sid_value = token_sid_string.value
+              kernel32.LocalFree(ctypes.cast(token_sid_string, ctypes.c_void_p))
+              token_sid_string = wintypes.LPWSTR()
+
+              # Keep the test data inside the AppContainer's own profile.
+              # Pass this directory as the child's current directory so the test
+              # opens file names relative to that directory, without changing ACLs
+              # on C:\\ or the runner's shared parent directories.
+              hr = userenv.GetAppContainerFolderPath(
+                  app_sid_value, ctypes.byref(appcontainer_folder_ptr)
+              )
+              check_hresult(hr, "GetAppContainerFolderPath")
+              appcontainer_folder_path = appcontainer_folder_ptr.value
+              if not appcontainer_folder_path or not os.path.isdir(appcontainer_folder_path):
+                  raise FileNotFoundError(
+                      f"AppContainer data folder is unavailable: {appcontainer_folder_path!r}"
+                  )
+              print(f"AppContainer data folder: {appcontainer_folder_path}", flush=True)
+
+              unique_name = uuid.uuid4().hex
+              test_dir = os.path.join(
+                  appcontainer_folder_path, f"filesystem-test-{unique_name}"
+              )
+              os.mkdir(test_dir)
+              print(f"Isolated test directory: {test_dir}", flush=True)
+
+              directory_acl = subprocess.run(
+                  [
+                      icacls_exe, test_dir, "/grant",
+                      f"*{app_sid_value}:(OI)(CI)(RX)"
+                  ],
+                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                  timeout=10,
+              )
+              if directory_acl.returncode != 0:
+                  raise RuntimeError(
+                      f"Could not grant AppContainer access to the test directory: "
+                      f"{directory_acl.stderr or directory_acl.stdout}"
+                  )
+
+              allowed_name = "container-readable.txt"
+              host_name = "host-only.txt"
+              allowed_file = os.path.join(test_dir, allowed_name)
+              host_file = os.path.join(test_dir, host_name)
+              with open(allowed_file, "w", encoding="utf-8") as handle:
+                  handle.write("This control file should be readable inside AppContainer.")
+              with open(host_file, "w", encoding="utf-8") as handle:
+                  handle.write("This file must remain unreadable from the AppContainer.")
+
+              result = subprocess.run(
+                  [
+                      icacls_exe, host_file, "/inheritance:r", "/grant:r",
+                      f"*{current_user_sid}:(F)", "*S-1-5-18:(F)",
+                      "/deny", f"*{app_sid_value}:(R)"
+                  ],
+                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                  timeout=10,
+              )
+              if result.returncode != 0:
+                  raise RuntimeError(
+                      f"Could not restrict the protected test file ACL: "
+                      f"{result.stderr or result.stdout}"
+                  )
+
+              for checked_path in (appcontainer_folder_path, test_dir, allowed_file, host_file):
+                  acl = subprocess.run(
+                      [icacls_exe, checked_path],
+                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      timeout=10,
+                  )
+                  print(f"ACL for {checked_path}:", flush=True)
+                  print(acl.stdout.strip())
+
+              with open(host_file, "r", encoding="utf-8") as handle:
+                  if "must remain unreadable" not in handle.read():
+                      raise RuntimeError("Host-side access control check failed.")
+              print("Host process can read the protected test file.", flush=True)
+
+              def run_appcontainer(application, arguments, current_directory=None):
+                  startup = STARTUPINFOEXW()
+                  startup.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+                  startup.lpAttributeList = attribute_list
+                  command_line = ctypes.create_unicode_buffer(f'"{application}" {arguments}')
+                  process_info = PROCESS_INFORMATION()
+                  check(
+                      kernel32.CreateProcessW(
+                          application, command_line, None, None, False,
+                          EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                          None, current_directory or system_dir, ctypes.byref(startup),
+                          ctypes.byref(process_info)
+                      ),
+                      "CreateProcessW(AppContainer)",
+                  )
+                  try:
+                      # Verify the actual child token carries the exact SID that
+                      # receives the filesystem ACL entries.
+                      child_token = wintypes.HANDLE()
+                      check(
+                          advapi32.OpenProcessToken(
+                              process_info.hProcess, TOKEN_QUERY, ctypes.byref(child_token)
+                          ),
+                          "OpenProcessToken(AppContainer child)",
+                      )
+                      try:
+                          token_needed = wintypes.DWORD(0)
+                          advapi32.GetTokenInformation(
+                              child_token, TOKEN_APPCONTAINER_SID_CLASS,
+                              None, 0, ctypes.byref(token_needed)
+                          )
+                          if ctypes.get_last_error() != 122:
+                              raise ctypes.WinError(
+                                  ctypes.get_last_error(),
+                                  "GetTokenInformation(TokenAppContainerSid size)",
+                              )
+                          token_buffer = ctypes.create_string_buffer(token_needed.value)
+                          check(
+                              advapi32.GetTokenInformation(
+                                  child_token, TOKEN_APPCONTAINER_SID_CLASS,
+                                  token_buffer, token_needed.value, ctypes.byref(token_needed)
+                              ),
+                              "GetTokenInformation(TokenAppContainerSid)",
+                          )
+                          token_info = ctypes.cast(
+                              token_buffer,
+                              ctypes.POINTER(TOKEN_APPCONTAINER_INFORMATION),
+                          ).contents
+                          if not token_info.TokenAppContainer:
+                              raise RuntimeError("Child token has no AppContainer SID.")
+                          child_sid_text = wintypes.LPWSTR()
+                          check(
+                              advapi32.ConvertSidToStringSidW(
+                                  token_info.TokenAppContainer, ctypes.byref(child_sid_text)
+                              ),
+                              "ConvertSidToStringSidW(child AppContainer SID)",
+                          )
+                          try:
+                              child_sid_value = child_sid_text.value
+                          finally:
+                              kernel32.LocalFree(
+                                  ctypes.cast(child_sid_text, ctypes.c_void_p)
+                              )
+                      finally:
+                          kernel32.CloseHandle(child_token)
+
+                      print(f"Child AppContainer SID: {child_sid_value}", flush=True)
+                      if child_sid_value != app_sid_value:
+                          raise RuntimeError(
+                              "Child token AppContainer SID does not match the SID used for ACLs."
+                          )
+
+                      wait_result = kernel32.WaitForSingleObject(process_info.hProcess, 15000)
+                      if wait_result != WAIT_OBJECT_0:
+                          kernel32.TerminateProcess(process_info.hProcess, 124)
+                          kernel32.WaitForSingleObject(process_info.hProcess, 5000)
+                          raise TimeoutError(f"AppContainer child timed out: {application}")
+                      exit_code = wintypes.DWORD()
+                      check(
+                          kernel32.GetExitCodeProcess(process_info.hProcess, ctypes.byref(exit_code)),
+                          "GetExitCodeProcess",
+                      )
+                      return exit_code.value
+                  finally:
+                      kernel32.CloseHandle(process_info.hThread)
+                      kernel32.CloseHandle(process_info.hProcess)
+
+              baseline = run_appcontainer(cmd_exe, "/d /c exit 0")
+              print(f"AppContainer command execution baseline exit code: {baseline}")
+              if baseline != 0:
+                  raise RuntimeError("A harmless command could not execute inside AppContainer.")
+
+              allowed_command = f'/d /c type "{allowed_name}" > nul'
+              allowed_result = run_appcontainer(cmd_exe, allowed_command, test_dir)
+              print(f"AppContainer control-file read exit code: {allowed_result}")
+              if allowed_result != 0:
+                  raise RuntimeError(
+                      "AppContainer could not read the explicitly permitted control file."
+                  )
+              print("AppContainer can read the explicitly permitted control file.", flush=True)
+
+              read_command = f'/d /c type "{host_name}" > nul'
+              read_result = run_appcontainer(cmd_exe, read_command, test_dir)
+              print(f"AppContainer protected-file read exit code: {read_result}")
+              if read_result == 0:
+                  raise RuntimeError("SECURITY FAILURE: AppContainer read a host-only file.")
+              print("Expected result: AppContainer was denied access to the host-only file.")
+              print("WINDOWS_APPCONTAINER_FILESYSTEM_TEST=SUCCESS")
+
+          finally:
+              if attribute_initialized:
+                  kernel32.DeleteProcThreadAttributeList(attribute_list)
+              if current_token:
+                  kernel32.CloseHandle(current_token)
+              if token_sid_string:
+                  kernel32.LocalFree(ctypes.cast(token_sid_string, ctypes.c_void_p))
+              if test_dir and os.path.isdir(test_dir):
+                  try:
+                      shutil.rmtree(test_dir)
+                  except OSError as exc:
+                      print("WARNING: temporary test directory cleanup failed:", test_dir, repr(exc))
+              if appcontainer_folder_ptr:
+                  ole32.CoTaskMemFree(ctypes.cast(appcontainer_folder_ptr, ctypes.c_void_p))
+                  appcontainer_folder_ptr = wintypes.LPWSTR()
+              if profile_created:
+                  hr = userenv.DeleteAppContainerProfile(profile_name)
+                  if hr < 0:
+                      print(f"WARNING: DeleteAppContainerProfile HRESULT 0x{ctypes.c_uint32(hr).value:08X}")
+              if profile_sid:
+                  advapi32.FreeSid(profile_sid)
+                  profile_sid = ctypes.c_void_p()
+              print("Temporary AppContainer test resources cleaned up.")
+          '@ | python -u -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "AppContainer filesystem isolation test failed."
+          }

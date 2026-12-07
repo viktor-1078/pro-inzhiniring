@@ -1,0 +1,234 @@
+name: Cloud sandbox - Windows Job Object isolation test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  job-object-test:
+    name: Verify child-process containment and cleanup
+    runs-on: windows-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Test Windows Job Object kill-on-close behavior
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $pythonScript = @'
+          import ctypes
+          import os
+          import sys
+          from ctypes import wintypes
+
+          if os.name != "nt":
+              raise RuntimeError("This test requires Windows.")
+
+          kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+          class IO_COUNTERS(ctypes.Structure):
+              _fields_ = [
+                  ("ReadOperationCount", ctypes.c_ulonglong),
+                  ("WriteOperationCount", ctypes.c_ulonglong),
+                  ("OtherOperationCount", ctypes.c_ulonglong),
+                  ("ReadTransferCount", ctypes.c_ulonglong),
+                  ("WriteTransferCount", ctypes.c_ulonglong),
+                  ("OtherTransferCount", ctypes.c_ulonglong),
+              ]
+
+          class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+              _fields_ = [
+                  ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                  ("PerJobUserTimeLimit", ctypes.c_longlong),
+                  ("LimitFlags", wintypes.DWORD),
+                  ("MinimumWorkingSetSize", ctypes.c_size_t),
+                  ("MaximumWorkingSetSize", ctypes.c_size_t),
+                  ("ActiveProcessLimit", wintypes.DWORD),
+                  ("Affinity", ctypes.c_size_t),
+                  ("PriorityClass", wintypes.DWORD),
+                  ("SchedulingClass", wintypes.DWORD),
+              ]
+
+          class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+              _fields_ = [
+                  ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                  ("IoInfo", IO_COUNTERS),
+                  ("ProcessMemoryLimit", ctypes.c_size_t),
+                  ("JobMemoryLimit", ctypes.c_size_t),
+                  ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                  ("PeakJobMemoryUsed", ctypes.c_size_t),
+              ]
+
+          class STARTUPINFOW(ctypes.Structure):
+              _fields_ = [
+                  ("cb", wintypes.DWORD),
+                  ("lpReserved", wintypes.LPWSTR),
+                  ("lpDesktop", wintypes.LPWSTR),
+                  ("lpTitle", wintypes.LPWSTR),
+                  ("dwX", wintypes.DWORD),
+                  ("dwY", wintypes.DWORD),
+                  ("dwXSize", wintypes.DWORD),
+                  ("dwYSize", wintypes.DWORD),
+                  ("dwXCountChars", wintypes.DWORD),
+                  ("dwYCountChars", wintypes.DWORD),
+                  ("dwFillAttribute", wintypes.DWORD),
+                  ("dwFlags", wintypes.DWORD),
+                  ("wShowWindow", wintypes.WORD),
+                  ("cbReserved2", wintypes.WORD),
+                  ("lpReserved2", ctypes.POINTER(ctypes.c_ubyte)),
+                  ("hStdInput", wintypes.HANDLE),
+                  ("hStdOutput", wintypes.HANDLE),
+                  ("hStdError", wintypes.HANDLE),
+              ]
+
+          class PROCESS_INFORMATION(ctypes.Structure):
+              _fields_ = [
+                  ("hProcess", wintypes.HANDLE),
+                  ("hThread", wintypes.HANDLE),
+                  ("dwProcessId", wintypes.DWORD),
+                  ("dwThreadId", wintypes.DWORD),
+              ]
+
+          def check(ok, operation):
+              if not ok:
+                  raise ctypes.WinError(ctypes.get_last_error(), operation)
+
+          kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+          kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+          kernel32.SetInformationJobObject.argtypes = [
+              wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
+          ]
+          kernel32.SetInformationJobObject.restype = wintypes.BOOL
+          kernel32.AssignProcessToJobObject.argtypes = [
+              wintypes.HANDLE, wintypes.HANDLE
+          ]
+          kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+          kernel32.CreateProcessW.argtypes = [
+              wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p,
+              ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD,
+              ctypes.c_void_p, wintypes.LPCWSTR,
+              ctypes.POINTER(STARTUPINFOW),
+              ctypes.POINTER(PROCESS_INFORMATION),
+          ]
+          kernel32.CreateProcessW.restype = wintypes.BOOL
+          kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+          kernel32.ResumeThread.restype = wintypes.DWORD
+          kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+          kernel32.WaitForSingleObject.restype = wintypes.DWORD
+          kernel32.GetExitCodeProcess.argtypes = [
+              wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)
+          ]
+          kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+          kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+          kernel32.TerminateProcess.restype = wintypes.BOOL
+          kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+          kernel32.CloseHandle.restype = wintypes.BOOL
+
+          CREATE_SUSPENDED = 0x00000004
+          CREATE_NO_WINDOW = 0x08000000
+          STARTF_USESHOWWINDOW = 0x00000001
+          SW_HIDE = 0
+          JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+          JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+          WAIT_OBJECT_0 = 0
+          STILL_ACTIVE = 259
+
+          job = None
+          process = None
+          thread = None
+          assigned = False
+
+          try:
+              job = kernel32.CreateJobObjectW(None, None)
+              check(bool(job), "CreateJobObjectW")
+
+              limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+              limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+              check(
+                  kernel32.SetInformationJobObject(
+                      job,
+                      JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                      ctypes.byref(limits),
+                      ctypes.sizeof(limits),
+                  ),
+                  "SetInformationJobObject",
+              )
+              print("Job Object created; kill-on-close limit configured.")
+
+              startup = STARTUPINFOW()
+              startup.cb = ctypes.sizeof(startup)
+              startup.dwFlags = STARTF_USESHOWWINDOW
+              startup.wShowWindow = SW_HIDE
+              process_info = PROCESS_INFORMATION()
+
+              comspec = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
+              command_line = ctypes.create_unicode_buffer(
+                  f'"{comspec}" /d /c ping -n 30 127.0.0.1 > nul'
+              )
+
+              check(
+                  kernel32.CreateProcessW(
+                      comspec,
+                      command_line,
+                      None,
+                      None,
+                      False,
+                      CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                      None,
+                      None,
+                      ctypes.byref(startup),
+                      ctypes.byref(process_info),
+                  ),
+                  "CreateProcessW",
+              )
+
+              process = process_info.hProcess
+              thread = process_info.hThread
+              print(f"Suspended child process created: PID={process_info.dwProcessId}")
+
+              check(
+                  kernel32.AssignProcessToJobObject(job, process),
+                  "AssignProcessToJobObject",
+              )
+              assigned = True
+              print("Child process assigned to Job Object.")
+
+              previous_suspend_count = kernel32.ResumeThread(thread)
+              check(previous_suspend_count != 0xFFFFFFFF, "ResumeThread")
+              print("Child process resumed.")
+
+              check(kernel32.CloseHandle(job), "CloseHandle(Job Object)")
+              job = None
+              print("Job Object handle closed.")
+
+              wait_result = kernel32.WaitForSingleObject(process, 5000)
+              check(wait_result == WAIT_OBJECT_0, "WaitForSingleObject(child)")
+              exit_code = wintypes.DWORD()
+              check(kernel32.GetExitCodeProcess(process, ctypes.byref(exit_code)), "GetExitCodeProcess")
+              check(exit_code.value != STILL_ACTIVE, "Child process still active")
+
+              print(f"Child process terminated after Job Object close; exit code={exit_code.value}.")
+              print("WINDOWS_JOB_OBJECT_TEST=SUCCESS")
+
+          finally:
+              if process:
+                  if assigned and job:
+                      kernel32.CloseHandle(job)
+                      job = None
+                  if kernel32.WaitForSingleObject(process, 0) != WAIT_OBJECT_0:
+                      kernel32.TerminateProcess(process, 1)
+                      kernel32.WaitForSingleObject(process, 5000)
+                  kernel32.CloseHandle(process)
+              if thread:
+                  kernel32.CloseHandle(thread)
+              if job:
+                  kernel32.CloseHandle(job)
+          '@
+
+          $pythonScript | python -
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows Job Object process-containment test failed."
+          }

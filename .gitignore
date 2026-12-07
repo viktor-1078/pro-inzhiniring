@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# Local secrets and configuration
+.env
+.env.*
+!.env.example
+config/db.php
+**/config/db.php
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local runtime output
+cloud-sandbox-inputs/
+cloud-sandbox-output/
+control-output/
+*.sqlite
+*.sqlite3
+*.db
+
+# Local editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

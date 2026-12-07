@@ -1,0 +1,279 @@
+name: Cloud sandbox - First install and readiness check
+
+run-name: Sandbox setup check - ${{ github.event.head_commit.message || github.run_id }}
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/cloud-sandbox-setup-check.yml"
+      - ".github/workflows/cloud-sandbox-dispatch.yml"
+      - ".github/workflows/cloud-sandbox-control.yml"
+      - "sandbox/**"
+      - "site-handler/**"
+      - "docs/TEMPLATE_SETUP_RU.md"
+      - "README.md"
+  workflow_dispatch:
+
+concurrency:
+  group: cloud-sandbox-setup-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  setup-check:
+    name: Validate the complete Cloud Sandbox installation
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out the repository with history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install sandbox runtime dependencies and confirm Chrome
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check playwright cryptography
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not install the Python packages required by Cloud Sandbox."
+          }
+
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path -LiteralPath $chrome)) {
+            throw "Google Chrome is not available on this Windows runner: $chrome"
+          }
+
+          Write-Host "Python:"
+          python --version
+          Write-Host "Chrome:"
+          (Get-Item -LiteralPath $chrome).VersionInfo | Select-Object ProductVersion, FileVersion
+          Write-Host "Playwright:"
+          python -c "import playwright; print(playwright.__file__)"
+
+      - name: Validate repository layout, manifests and PHP package checksums
+        shell: pwsh
+        env:
+          CLOUD_TASK_ARTIFACTS: cloud-sandbox-output/setup-check
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path $env:CLOUD_TASK_ARTIFACTS | Out-Null
+          python -u sandbox/setup_preflight.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "Repository preflight failed. Inspect setup-preflight.json."
+          }
+
+      - name: Compile every Python module
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m compileall -q sandbox
+          if ($LASTEXITCODE -ne 0) {
+            throw "One or more Python modules failed syntax compilation."
+          }
+
+      - name: Run isolated regression tests
+        shell: pwsh
+        env:
+          CLOUD_SANDBOX_HELPERS: sandbox
+          CLOUD_TASK_ARTIFACTS: cloud-sandbox-output/setup-check
+          CLOUD_TASK_WORKSPACE: cloud-sandbox-output/setup-check/workspace
+          CLOUD_TASK_ID: setup-check
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path $env:CLOUD_TASK_ARTIFACTS, $env:CLOUD_TASK_WORKSPACE | Out-Null
+
+          $tests = @(
+            'sandbox/browser_profile_store_test.py',
+            'sandbox/browser_profile_repository_test.py',
+            'sandbox/browser_profile_dispatch_test.py',
+            'sandbox/browser_sessions_test.py',
+            'sandbox/site_handler_test.py',
+            'sandbox/site_handler_db_test.py',
+            'sandbox/site_handler_package_test.py',
+            'sandbox/large_input_transfer_test.py',
+            'sandbox/queue_persistence_test.py'
+          )
+
+          foreach ($test in $tests) {
+            Write-Host ""
+            Write-Host "===== Running $test ====="
+            python -u $test
+            if ($LASTEXITCODE -ne 0) {
+              throw "Regression test failed: $test"
+            }
+          }
+
+      - name: Exercise the HTTP queue, parallel workers and Chrome artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u sandbox/queue_client.py --workers 16 --timeout-seconds 180 --max-wait-seconds 300
+          if ($LASTEXITCODE -ne 0) {
+            throw "The queue API functional test failed."
+          }
+
+      - name: Safely check the configured website (optional)
+        shell: pwsh
+        env:
+          SITE_HANDLER_API_KEY: ${{ secrets.SITE_HANDLER_API_KEY }}
+          CLOUD_SANDBOX_HELPERS: sandbox
+          CLOUD_TASK_ARTIFACTS: cloud-sandbox-output/setup-check
+          CLOUD_TASK_WORKSPACE: cloud-sandbox-output/setup-check/site-preflight
+          CLOUD_TASK_ID: setup-check-site
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path $env:CLOUD_TASK_ARTIFACTS, $env:CLOUD_TASK_WORKSPACE | Out-Null
+
+          if ([string]::IsNullOrWhiteSpace($env:SITE_HANDLER_API_KEY)) {
+            @{
+              status = 'not_configured'
+              message = 'Core sandbox checks can pass without a website key. Add SITE_HANDLER_API_KEY when the Site Handler is installed.'
+              real_site_contacted = $false
+              real_database_contacted = $false
+            } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $env:CLOUD_TASK_ARTIFACTS 'site-handler-preflight.json')
+            Write-Host "SITE_HANDLER_PREFLIGHT=SKIPPED (SITE_HANDLER_API_KEY is not configured)"
+          }
+          else {
+            python -u sandbox/tasks/site_handler_preflight.py
+            if ($LASTEXITCODE -ne 0) {
+              throw "The configured Site Handler did not pass its read-only preflight."
+            }
+          }
+
+      - name: Test real inbox dispatch and persistent result publication
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifestName = "setup-validation-$env:GITHUB_RUN_ID.json"
+          $manifestPath = Join-Path 'inbox' $manifestName
+          $taskCode = @'
+          from pathlib import Path
+          import json
+          import os
+          import sys
+
+          forbidden = {"GITHUB_TOKEN", "GH_TOKEN", "BROWSER_PROFILE_ENCRYPTION_KEY", "SITE_HANDLER_API_KEY", "CRAZYROUTER_API_KEY"}
+          leaked = sorted(name for name in forbidden if os.environ.get(name))
+          if leaked:
+              raise RuntimeError("Host credentials reached the test task: " + ", ".join(leaked))
+
+          artifacts = Path(os.environ["CLOUD_TASK_ARTIFACTS"])
+          artifacts.mkdir(parents=True, exist_ok=True)
+          report = {
+              "status": "success",
+              "python": sys.version.split()[0],
+              "host_credentials_passed_to_task": False,
+              "repository": os.environ.get("GITHUB_REPOSITORY"),
+          }
+          (artifacts / "setup-e2e.json").write_text(
+              json.dumps(report, ensure_ascii=False, indent=2),
+              encoding="utf-8",
+          )
+          print("SETUP_E2E_TASK=SUCCESS")
+          '@
+
+          $manifest = @{
+            version = 1
+            name = 'Cloud Sandbox setup end-to-end probe'
+            workers = 1
+            timeout_seconds = 120
+            tasks = @(
+              @{
+                id = 'setup-e2e-probe'
+                name = 'Run one isolated inbox task and create a report'
+                code = $taskCode
+              }
+            )
+          }
+
+          try {
+            $manifest | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 $manifestPath
+            Write-Host "Dispatching a temporary test manifest through the real inbox dispatcher."
+            python -u sandbox/dispatch_worker.py --manifest ("inbox/" + $manifestName)
+            if ($LASTEXITCODE -ne 0) {
+              throw "The real inbox dispatcher failed its setup probe."
+            }
+
+            Remove-Item -Force -LiteralPath $manifestPath
+            $taskArtifact = 'cloud-sandbox-output/tasks/setup-e2e-probe/artifacts/setup-e2e.json'
+            if (-not (Test-Path -LiteralPath $taskArtifact)) {
+              throw "The dispatcher did not produce the expected task artifact at $taskArtifact."
+            }
+
+            $env:CLOUD_SANDBOX_EXECUTION_OUTCOME = 'success'
+            python -u sandbox/publish_results.py
+            if ($LASTEXITCODE -ne 0) {
+              throw "The result publisher could not create the persistent results branch."
+            }
+          }
+          finally {
+            if (Test-Path -LiteralPath $manifestPath) {
+              Remove-Item -Force -LiteralPath $manifestPath
+            }
+          }
+
+      - name: Write the setup result to the GitHub Actions summary
+        if: always()
+        shell: pwsh
+        env:
+          SETUP_JOB_STATUS: ${{ job.status }}
+        run: |
+          $lines = @(
+            '# Cloud Sandbox — installation check',
+            '',
+            "- Overall job status: **$env:SETUP_JOB_STATUS**",
+            '- Repository/PHP package integrity, Python modules, browser automation, regression tests and queue API are checked in this workflow.',
+            '- A temporary task is sent through the real inbox dispatcher; its result is published to a separate sandbox-results branch.',
+            '- Website check is read-only and runs only when SITE_HANDLER_API_KEY is configured.',
+            '- The self-check does not install/update PHP files or modify a real website database.'
+          )
+
+          $siteReport = 'cloud-sandbox-output/setup-check/site-handler-preflight.json'
+          if (Test-Path -LiteralPath $siteReport) {
+            try {
+              $site = Get-Content -Raw -LiteralPath $siteReport | ConvertFrom-Json
+              if ($site.status -eq 'not_configured') {
+                $lines += '- Website integration: **not configured yet**. The core sandbox can be used for non-site tasks; add the site key and rerun this check before using site operations.'
+              }
+              else {
+                $lines += '- Website integration: read-only preflight report was produced; inspect the JSON report for the handler and database capability status.'
+              }
+            }
+            catch {
+              $lines += '- Website integration: see the preflight step logs.'
+            }
+          }
+
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload the complete setup report and test artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloud-sandbox-setup-check-${{ github.run_id }}
+          path: |
+            cloud-sandbox-output/
+            !cloud-sandbox-output/**/browser-profile-states/**
+            !cloud-sandbox-output/**/browser-profile-state/**
+            !cloud-sandbox-output/**/profile-states/**
+            !cloud-sandbox-output/**/profile-state/**
+            !cloud-sandbox-output/**/storage-states/**
+            !cloud-sandbox-output/**/auth-states/**
+            !cloud-sandbox-output/**/storage-state*.json
+            !cloud-sandbox-output/**/auth-state*.json
+          if-no-files-found: warn
+          retention-days: 30
+          include-hidden-files: true
